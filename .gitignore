@@ -1,0 +1,56 @@
+# Dependencies
+node_modules/
+
+# WhatsApp session: these files give full access to the linked account. Never commit them.
+whatsapp_session/
+sesion_whatsapp/
+auth_info*/
+
+# Media produced or received while running the bot
+outputs/
+salidas/
+temp_*
+*.mp4
+*.webp
+*.ogg
+*.wav
+
+# Build output
+dist/
+
+# Local configuration and logs
+.env
+*.log
+npm-debug.log*
+
+# IDEs and editors
+.idea/
+*.iml
+*.iws
+*.ipr
+out/
+.vscode/
+*.code-workspace
+.history/
+.fleet/
+.zed/
+.cursor/
+*.sublime-project
+*.sublime-workspace
+.project
+.classpath
+.settings/
+nbproject/
+*.swp
+*.swo
+*~
+.vs/
+
+# Operating systems
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime state
+*.lock
+health.json
