@@ -1,6 +1,39 @@
-# Sound Sticker Bot
+# Sound Sticker Bot — WhatsApp Sound Sticker Maker (Stickers with Audio)
 
-Videoları ve **YouTube / TikTok linklerini** WhatsApp için **sesli hareketli çıkartmaya** çeviren bot.
+[![Tests](https://github.com/emreviaas/sound-sticker-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/emreviaas/sound-sticker-bot/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**English** · [Türkçe](#türkçe)
+
+Make **WhatsApp sound stickers** (animated stickers with audio) even if the "add sound" button has not reached your account yet. Send the bot a **video** or a **YouTube / TikTok link** and it replies with an animated sticker that plays sound. Save it to favourites and send it anywhere.
+
+- 🎬 Video → animated sticker with sound (512×512 WebP + Opus)
+- 🔗 YouTube & TikTok links → sound sticker (via yt-dlp), with clip ranges: `!ses <link> 0:12-0:17`
+- 🏷️ Your own sticker pack name and author on every sticker
+- 📦 Automatically fits WhatsApp's 500 KB sticker limit
+- 🪟 Windows, Linux, macOS and Docker
+
+**Quick start**
+
+```bash
+git clone https://github.com/emreviaas/sound-sticker-bot
+cd sound-sticker-bot
+npm ci --ignore-scripts --omit=dev
+cp .env.example .env      # Windows: copy .env.example .env
+npm start                 # scan the QR code with a SPARE WhatsApp number
+```
+
+Then message the bot: a video with the caption `!ses`, or `!ses https://youtu.be/...`.
+
+Requirements: Node.js 22.12+, FFmpeg, yt-dlp (for links). Recipients see the sound only if their WhatsApp supports sound stickers.
+
+> ⚠️ Not affiliated with WhatsApp or Meta. Uses the unofficial Baileys library as a linked device, which is against WhatsApp's terms and can get the number banned. **Use a spare number.**
+
+---
+
+## Türkçe
+
+**WhatsApp sesli sticker / sesli çıkartma yapma botu.** Videoları ve **YouTube / TikTok linklerini** WhatsApp için **sesli hareketli çıkartmaya** çeviren bot.
 
 Sen bota video ya da link gönderirsin, bot sana sesli çıkartmayı geri yollar. Çıkartmayı favorilerine ekleyip her sohbette kullanabilirsin. WhatsApp'ın kendi "sesli çıkartma oluştur" özelliği hesabına henüz gelmediyse işe yarar: sesli çıkartma **alabiliyorsan**, bu botla **üretebilirsin**.
 

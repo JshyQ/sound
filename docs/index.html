@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp Sound Sticker Maker — Stickers with Audio from Videos, YouTube &amp; TikTok | Sound Sticker Bot</title>
+<meta name="description" content="Free open-source WhatsApp sound sticker maker. Turn any video or YouTube/TikTok link into an animated WhatsApp sticker with sound, even without the add-sound button. WhatsApp sesli sticker / sesli çıkartma yapma.">
+<meta name="keywords" content="whatsapp sound sticker, whatsapp sticker with sound, audio sticker, sound sticker maker, whatsapp sesli sticker, sesli çıkartma, sesli sticker yapma, stickers con audio, stiker bersuara, figurinha com som">
+<link rel="canonical" href="https://emreviaas.github.io/sound-sticker-bot/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="WhatsApp Sound Sticker Maker — free & open source">
+<meta property="og:description" content="Turn videos and YouTube/TikTok links into WhatsApp stickers with sound.">
+<meta property="og:url" content="https://emreviaas.github.io/sound-sticker-bot/">
+<meta name="twitter:card" content="summary">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Sound Sticker Bot",
+  "applicationCategory": "MultimediaApplication",
+  "operatingSystem": "Windows, Linux, macOS",
+  "description": "Open-source bot that turns videos and YouTube/TikTok links into WhatsApp animated stickers with sound.",
+  "url": "https://emreviaas.github.io/sound-sticker-bot/",
+  "downloadUrl": "https://github.com/emreviaas/sound-sticker-bot",
+  "license": "https://opensource.org/licenses/MIT",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    { "@type": "Question", "name": "How do I make a WhatsApp sticker with sound?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Run Sound Sticker Bot on a spare WhatsApp number, then send it a video with the caption !ses or a YouTube/TikTok link. It replies with an animated sticker that plays sound; save it to favourites." } },
+    { "@type": "Question", "name": "I can receive sound stickers but cannot create them. Why?",
+      "acceptedAnswer": { "@type": "Answer", "text": "WhatsApp is rolling out the create-with-sound button gradually. Playback often arrives first. This bot creates the sticker for you, so you only need playback support." } },
+    { "@type": "Question", "name": "WhatsApp sesli sticker nasıl yapılır?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Botu yedek bir numaraya bağla, bota açıklaması !ses olan bir video ya da YouTube/TikTok linki gönder. Bot sesli çıkartmayı geri yollar; favorilere ekleyip her sohbette kullan." } }
+  ]
+}
+</script>
+<style>
+  :root {
+    --ink: #10201a; --paper: #f4f1e8; --accent: #1f9d55; --accent-ink: #0b3d22;
+    --muted: #5b6b63; --card: #fffdf7; --line: #d9d3c3;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 17px/1.6 "Segoe UI", system-ui, sans-serif; color: var(--ink); background: var(--paper); }
+  main { max-width: 820px; margin: 0 auto; padding: 56px 22px 80px; }
+  .tag { display: inline-block; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent-ink);
+         background: #cfeedd; padding: 4px 10px; border-radius: 4px; }
+  h1 { font-family: Georgia, "Times New Roman", serif; font-size: clamp(34px, 6vw, 56px); line-height: 1.05; margin: 18px 0 14px; }
+  h1 em { color: var(--accent); font-style: italic; }
+  .lead { font-size: 20px; color: var(--muted); max-width: 640px; }
+  .cta { display: flex; gap: 12px; flex-wrap: wrap; margin: 28px 0 44px; }
+  .btn { display: inline-block; padding: 13px 22px; border-radius: 6px; font-weight: 600; text-decoration: none; }
+  .btn-main { background: var(--ink); color: var(--paper); box-shadow: 4px 4px 0 var(--accent); transition: transform .15s, box-shadow .15s; }
+  .btn-main:hover, .btn-main:focus-visible { transform: translate(-2px, -2px); box-shadow: 6px 6px 0 var(--accent); }
+  .btn-ghost { border: 2px solid var(--ink); color: var(--ink); }
+  .btn-ghost:hover, .btn-ghost:focus-visible { background: var(--ink); color: var(--paper); }
+  h2 { font-family: Georgia, serif; font-size: 28px; margin: 48px 0 12px; }
+  pre { background: var(--ink); color: #d8f5e4; padding: 18px; border-radius: 8px; overflow-x: auto; font-size: 15px; }
+  code { font-family: Consolas, "Cascadia Mono", monospace; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; }
+  .card b { display: block; margin-bottom: 4px; }
+  .warn { border-left: 4px solid #d97706; background: #fff4e0; padding: 12px 16px; border-radius: 4px; }
+  footer { margin-top: 60px; color: var(--muted); font-size: 14px; }
+  a { color: var(--accent-ink); }
+</style>
+</head>
+<body>
+<main>
+  <span class="tag">Free · Open source · MIT</span>
+  <h1>WhatsApp stickers <em>with sound</em>, from any video or link.</h1>
+  <p class="lead">Can receive sound stickers but can't make them? Send this bot a video or a YouTube / TikTok link and get back an animated sticker that plays audio.</p>
+  <div class="cta">
+    <a class="btn btn-main" href="https://github.com/emreviaas/sound-sticker-bot">Get it on GitHub</a>
+    <a class="btn btn-ghost" href="#turkce">Türkçe</a>
+  </div>
+
+  <div class="grid">
+    <div class="card"><b>🎬 Video → sound sticker</b>Animated 512×512 WebP with Opus audio, fitted to the 500 KB limit.</div>
+    <div class="card"><b>🔗 YouTube &amp; TikTok</b>Paste a link, optionally pick a range: <code>!ses &lt;link&gt; 0:12-0:17</code></div>
+    <div class="card"><b>🏷️ Your pack name</b>Every sticker carries your own pack name and author.</div>
+  </div>
+
+  <h2>Quick start</h2>
+<pre><code>git clone https://github.com/emreviaas/sound-sticker-bot
+cd sound-sticker-bot
+npm ci --ignore-scripts --omit=dev
+cp .env.example .env
+npm start   # scan the QR with a spare WhatsApp number</code></pre>
+  <p>Needs Node.js 22.12+, FFmpeg and yt-dlp. Then message the bot a video captioned <code>!ses</code>, or <code>!ses https://youtu.be/…</code>.</p>
+  <p class="warn">Not affiliated with WhatsApp or Meta. The bot logs in as a linked device through an unofficial library, which breaks WhatsApp's terms and can get that number banned. Use a spare number.</p>
+
+  <h2 id="turkce">Türkçe: WhatsApp sesli sticker yapma</h2>
+  <p>WhatsApp'ta sesli çıkartma <strong>alabiliyor</strong> ama <strong>oluşturamıyor</strong> musun? "Ses ekle" düğmesi hesabına henüz gelmediyse bu bot senin için yapar. Bota bir video (açıklama: <code>!ses</code>) ya da YouTube / TikTok linki gönder, sesli hareketli çıkartmayı geri alırsın. Çıkartmaya basılı tut, favorilere ekle, her sohbette kullan.</p>
+  <p>Kurulum ve tüm ayarlar: <a href="https://github.com/emreviaas/sound-sticker-bot#türkçe">GitHub sayfasındaki Türkçe rehber</a>.</p>
+
+  <footer>Sound Sticker Bot · MIT License · <a href="https://github.com/emreviaas/sound-sticker-bot">github.com/emreviaas/sound-sticker-bot</a></footer>
+</main>
+</body>
+</html>
