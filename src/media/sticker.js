@@ -12,7 +12,7 @@ const DIRECT_ENCODE = Object.freeze({ fps: 30, quality: 35, scale: STICKER_SIZE,
 
 
 /** Frame rates considered for long clips, best first. */
-const FPS_LADDER = Object.freeze([30, 24, 20, 15, 12, 10, 8, 6, 5, 4]);
+const FPS_LADDER = Object.freeze([30, 24, 20]);
 /**
  * Internal picture sizes considered for long clips, best first. Frames are
  * scaled to this size and then upscaled to fill the 512x512 canvas.
