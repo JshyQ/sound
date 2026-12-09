@@ -22,7 +22,6 @@ const { log } = require('../logger');
 const { runStep } = require('../retry');
 const { computeWaveform } = require('../media/audio');
 const { STICKER_SIZE } = require('../media/sticker');
-const { addStickerMetadata } = require('../media/exif');
 const { parseRawFields, findBytesField, describeRawFields } = require('../protobuf');
 const { STICKER_AUDIO_FIELD, attachAudio } = require('../sticker-audio-patch');
 
@@ -37,6 +36,26 @@ const NETWORK_STEP = Object.freeze({
 });
 /** How long a step waits for the connection to come back before failing. */
 const CONNECTION_WAIT_MS = 60_000;
+
+/** Text of the errors WhatsApp uses to refuse a media file that is too heavy. */
+const TOO_LARGE_PATTERN = /\b413\b|too ?large|payload too large|media too large|exceeds (the )?(maximum|allowed)/i;
+
+/**
+ * Whether a failed upload or send was WhatsApp refusing the sticker as too heavy.
+ *
+ * @param {any} error
+ * @returns {boolean}
+ */
+function isTooLargeError(error) {
+    const parts = [
+        error && error.message,
+        error && error.output && error.output.statusCode,
+        error && error.output && error.output.payload && error.output.payload.message,
+        error && error.data && error.data.statusCode,
+        error && error.statusCode
+    ];
+    return TOO_LARGE_PATTERN.test(parts.filter(Boolean).join(' '));
+}
 
 /**
  * Checks that an encoded `Message` really carries the audio inside its sticker.
@@ -102,12 +121,12 @@ function upload(connection, name, media) {
  * @param {boolean} [params.debug] Print the raw outgoing message.
  * @returns {Promise<UploadedMedia>}
  */
-async function sendSoundSticker(connection, chatJid, { webpPath, oggPath, seconds, quoted, debug = false, metadata }) {
+async function sendSoundSticker(connection, chatJid, { webpPath, oggPath, seconds, quoted, debug = false }) {
     const uploadedAudio = await upload(connection, 'upload audio',
         { audio: fs.readFileSync(oggPath), mimetype: AUDIO_MIMETYPE, seconds });
     const waveform = await runStep('waveform', () => computeWaveform(oggPath));
     const uploadedSticker = await upload(connection, 'upload sticker',
-        { sticker: addStickerMetadata(fs.readFileSync(webpPath), metadata), isAnimated: true });
+        { sticker: fs.readFileSync(webpPath), isAnimated: true });
 
     const audio = uploadedAudio.audioMessage;
     const audioMessageBytes = proto.Message.AudioMessage.encode(proto.Message.AudioMessage.create({
@@ -171,4 +190,6 @@ async function sendText(connection, chatJid, text, quoted) {
     return sent;
 }
 
-module.exports = { CONNECTION_WAIT_MS, sendSoundSticker, sendText, embeddedAudioSize, ownJidFor };
+module.exports = {
+    CONNECTION_WAIT_MS, sendSoundSticker, sendText, embeddedAudioSize, ownJidFor, isTooLargeError
+};
