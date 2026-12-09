@@ -1,64 +1,106 @@
 'use strict';
 
+/**
+ * Video -> animated WebP sticker (512x512, transparent padding, under a byte budget).
+ *
+ * Two encoders are available and the planner picks between them:
+ *
+ *  - `intra`  one complete picture per frame with FFmpeg's `libwebp`. Sharpest
+ *             per frame, but the size grows strictly with the frame count.
+ *  - `inter`  temporal prediction through WebPAnimEncoder (`libwebp_anim`, or
+ *             `libwebp` on FFmpeg >= 7). Several times smaller on real footage,
+ *             which is the only way 30-60 s clips reach a usable frame rate.
+ *
+ * `inter` reuses blocks from the previous frame when they barely changed. The
+ * tolerance (`cr_threshold`) is what produces the stale-block smearing the
+ * all-intra encoder was introduced to avoid, so it is pinned low: 0 at high
+ * quality, rising to 32 only at the very bottom of the ladder.
+ *
+ * The final size is predicted from a short sample (three 1-second windows spread
+ * across the clip, cut losslessly):
+ *
+ *   1. Encode the sample once per (encoder, quality) and measure bytes per frame.
+ *   2. Ask {@link planEncoding} for the highest frame rate that still leaves an
+ *      acceptable quality inside the budget, capped by `maxFrames`.
+ *   3. Encode the full clip once and step down while it is too heavy. If it came
+ *      out with room to spare, try one quality step higher and keep it if it fits.
+ *
+ * Short clips (<= 6 s) are first tried with a single high quality intra encode.
+ */
 
 const fs = require('node:fs');
 const os = require('node:os');
-const { runFfmpeg } = require('./ffmpeg');
+const { runFfmpeg, supportsEncoder, supportsAnimatedWebp } = require('./ffmpeg');
 const { parseWebp } = require('./webp');
 
 const STICKER_SIZE = 512;
-const SHORT_CLIP_SECONDS = 10;
-const DIRECT_ENCODE = Object.freeze({ fps: 30, quality: 35, scale: STICKER_SIZE, anim: true });
-
+const SHORT_CLIP_SECONDS = 6;
+const DIRECT_ENCODE = Object.freeze({ fps: 15, quality: 60, mode: 'intra' });
 
 /** Frame rates considered for long clips, best first. */
-const FPS_LADDER = Object.freeze([30, 24, 20]);
-/**
- * Internal picture sizes considered for long clips, best first. Frames are
- * scaled to this size and then upscaled to fill the 512x512 canvas.
- */
-const SCALE_LADDER = Object.freeze([512, 384, 256]);
-/**
- * How much each knob is worth when choosing between combinations that fit.
- * Every doubling of fps, of picture size (relative to 256) or of quality adds
- * this many points. Tune these if you prefer smoother motion or sharper frames.
- */
-const SCORE_WEIGHTS = Object.freeze({ fps: 1.2, scale: 1.3, quality: 0.9 });
+const FPS_LADDER = Object.freeze([15, 12, 10, 8, 6, 5]);
 /** libwebp quality levels (0-100) sampled for long clips, best first. */
 const QUALITY_LADDER = Object.freeze([75, 60, 45, 30, 20, 12, 6, 2]);
 /**
  * Minimum quality worth trading frames for, relaxed in order. The planner first
  * looks for the highest fps that fits with quality >= 30, then >= 12.
  */
-const QUALITY_FLOORS = Object.freeze([30, 12, 0]);
+const QUALITY_FLOORS = Object.freeze([30, 12]);
 
 /**
- * libwebp effort (0-6). Level 4 produces files within ~2 % of level 6 at the
- * same quality while being many times faster, so it is used for every encode.
+ * libwebp effort (0-6). Level 5 is within ~1 % of level 6 at the same quality
+ * while being several times faster, so it is used for every encode.
  */
-const COMPRESSION_LEVEL = 4;
+const COMPRESSION_LEVEL = 5;
 
-/** Fraction of the 500 KB limit targeted by the prediction (leaves room for estimation error). */
+/**
+ * Block-reuse tolerance of the inter-frame encoder by quality, as
+ * `[minimum quality, cr_threshold]` pairs, best first.
+ */
+const CR_THRESHOLD_STEPS = Object.freeze([[50, 0], [30, 8], [15, 18], [0, 32]]);
+
+/** Fraction of the limit targeted by the prediction (leaves room for estimation error). */
 const BUDGET_RATIO = 0.95;
+/** Full-length encodes allowed per encoder before giving up on it. */
 const MAX_FULL_ENCODES = 4;
 /** An upgrade is attempted when its predicted size is within this fraction of the limit (the result is verified anyway). */
 const UPGRADE_MARGIN = 1.03;
 const SAMPLE = Object.freeze({ windows: 3, windowSeconds: 1, fps: 10 });
 
+/** Encoder modes, in the order they are measured. */
+const MODES = Object.freeze(['intra', 'inter']);
+
 /**
- * FFmpeg filter chain: resample to `fps`, fit inside `scale`x`scale`, enlarge to
- * fit 512x512 when `scale` is smaller, then centre the picture on a transparent
- * 512x512 canvas.
+ * @param {number} quality
+ * @returns {number} `cr_threshold` used at that quality.
+ */
+function crThreshold(quality) {
+    for (const [floor, threshold] of CR_THRESHOLD_STEPS) if (quality >= floor) return threshold;
+    return CR_THRESHOLD_STEPS[CR_THRESHOLD_STEPS.length - 1][1];
+}
+
+/** Cached encoder name for inter-frame encoding (`null` when unsupported). */
+let interframeEncoder;
+/**
+ * @returns {Promise<string | null>} Encoder to use for temporal prediction.
+ */
+async function interframeEncoderName() {
+    if (interframeEncoder !== undefined) return interframeEncoder;
+    if (!(await supportsAnimatedWebp())) interframeEncoder = null;
+    else if (await supportsEncoder('libwebp_anim')) interframeEncoder = 'libwebp_anim';
+    else interframeEncoder = 'libwebp'; // FFmpeg >= 7: libwebp *is* the animated encoder
+    return interframeEncoder;
+}
+
+/**
+ * FFmpeg filter chain: resample to `fps`, fit inside 512x512 keeping the aspect
+ * ratio and centre the picture on a transparent 512x512 canvas.
  *
  * @param {number} fps
- * @param {number} [scale] Internal picture size (512 = full detail).
  * @returns {string}
  */
-function stickerFilter(fps, scale = STICKER_SIZE) {
-    const enlarge = scale < STICKER_SIZE
-        ? `,scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=decrease:flags=bicubic`
-        : '';
-    return `fps=${fps},scale=${scale}:${scale}:force_original_aspect_ratio=decrease:flags=lanczos${enlarge},` +
+function stickerFilter(fps) {
+    return `fps=${fps},scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=decrease,` +
         `format=rgba,pad=${STICKER_SIZE}:${STICKER_SIZE}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
 }
 
@@ -67,15 +109,20 @@ function stickerFilter(fps, scale = STICKER_SIZE) {
  *
  * @param {string} input
  * @param {string} output
- * @param {{ fps: number, quality: number, scale?: number, duration?: number }} params
+ * @param {{ fps: number, quality: number, duration?: number, mode?: 'intra' | 'inter' }} params
  * @returns {Promise<number>} Output size in bytes.
  */
-async function encodeWebp(input, output, { fps, quality, scale = STICKER_SIZE, duration, anim = true }) {
+async function encodeWebp(input, output, { fps, quality, duration, mode = 'intra' }) {
+    const inter = mode === 'inter';
+    const encoder = inter ? await interframeEncoderName() : 'libwebp';
+    if (inter && !encoder) throw new Error('this FFmpeg build cannot encode animated WebP with temporal prediction');
     await runFfmpeg([
         ...(duration ? ['-t', duration.toFixed(3)] : []), '-i', input,
-        '-an', '-c:v', anim ? 'libwebp_anim' : 'libwebp', '-lossless', '0', '-q:v', String(quality),
+        '-an', '-c:v', encoder, '-lossless', '0', '-q:v', String(quality),
         '-compression_level', String(COMPRESSION_LEVEL),
-        '-vf', stickerFilter(fps, scale), '-loop', '0', output
+        '-preset', 'photo', '-sharp_yuv', '1', '-alpha_quality', '100',
+        '-cr_threshold', String(inter ? crThreshold(quality) : 0),
+        '-vf', stickerFilter(fps), '-loop', '0', output
     ]);
     return fs.statSync(output).size;
 }
@@ -120,16 +167,17 @@ async function mapWithConcurrency(items, limit, fn) {
 }
 
 /**
- * Measures the average WebP cost of one frame at every combination of
- * {@link SCALE_LADDER} and {@link QUALITY_LADDER}, using a short lossless sample
- * of the clip.
+ * Measures the average WebP cost of one frame at every quality of
+ * {@link QUALITY_LADDER}, for every requested encoder, using a short lossless
+ * sample of the clip.
  *
  * @param {string} input
  * @param {string} output Final sticker path (temporary files are created next to it).
  * @param {number} duration
- * @returns {Promise<Record<number, Record<number, number>>>} scale -> quality -> bytes per frame
+ * @param {readonly string[]} [modes]
+ * @returns {Promise<Record<string, Record<number, number>>>} mode -> quality -> bytes per frame
  */
-async function measureBytesPerFrame(input, output, duration) {
+async function measureBytesPerFrame(input, output, duration, modes = MODES) {
     const sample = `${output}.sample.mkv`;
     const windows = sampleWindows(duration)
         .map(({ start, end }) => `between(t,${start.toFixed(3)},${end.toFixed(3)})`).join('+');
@@ -141,22 +189,32 @@ async function measureBytesPerFrame(input, output, duration) {
             '-c:v', 'ffv1', sample
         ]);
 
-        const jobs = SCALE_LADDER.flatMap((scale) => QUALITY_LADDER.map((quality) => ({ scale, quality })));
+        const jobs = [];
+        for (const mode of modes) {
+            if (mode === 'inter' && !(await supportsAnimatedWebp())) continue;
+            for (const quality of QUALITY_LADDER) jobs.push({ mode, quality });
+        }
+
         const limit = Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length);
-        const measurements = await mapWithConcurrency(jobs, limit, async ({ scale, quality }) => {
-            const file = `${output}.s${scale}q${quality}.webp`;
+        const measurements = await mapWithConcurrency(jobs, limit, async ({ mode, quality }) => {
+            const file = `${output}.${mode}.q${quality}.webp`;
             try {
-                const bytes = await encodeWebp(sample, file, { fps: SAMPLE.fps, quality, scale });
+                const bytes = await encodeWebp(sample, file, { fps: SAMPLE.fps, quality, mode });
                 const info = parseWebp(fs.readFileSync(file));
-                return { scale, quality, perFrame: bytes / Math.max(1, info ? info.frames : 1) };
+                return { mode, quality, bytes: bytes / Math.max(1, info ? info.frames : 1) };
+            } catch {
+                return { mode, quality, bytes: NaN };
             } finally {
                 fs.rmSync(file, { force: true });
             }
         });
 
-        /** @type {Record<number, Record<number, number>>} */
+        /** @type {Record<string, Record<number, number>>} */
         const table = {};
-        for (const { scale, quality, perFrame } of measurements) (table[scale] ||= {})[quality] = perFrame;
+        for (const { mode, quality, bytes } of measurements) {
+            if (!Number.isFinite(bytes)) continue;
+            (table[mode] ??= {})[quality] = bytes;
+        }
         return table;
     } finally {
         fs.rmSync(sample, { force: true });
@@ -167,37 +225,23 @@ async function measureBytesPerFrame(input, output, duration) {
  * @typedef {object} EncodingPlan
  * @property {number} fps
  * @property {number} quality
- * @property {number} scale
  * @property {number} predictedBytes
  * @property {boolean} fitsBudget Whether the prediction is under the budget.
  */
 
 /**
- * Higher is better. Used only to rank combinations that already fit the budget.
+ * Chooses frame rate and quality for a clip from measured per-frame costs.
  *
- * @param {{ fps: number, quality: number, scale: number }} c
- * @returns {number}
- */
-function scoreSetting({ fps, quality, scale }) {
-    return SCORE_WEIGHTS.fps * Math.log2(fps) +
-        SCORE_WEIGHTS.scale * Math.log2(scale / SCALE_LADDER[SCALE_LADDER.length - 1]) +
-        SCORE_WEIGHTS.quality * Math.log2(Math.max(1, quality));
-}
-
-/**
- * Chooses frame rate, picture size and quality for a clip from measured
- * per-frame costs.
- *
- * Every combination allowed by `maxFrames` whose predicted size fits the budget
- * is a candidate. Candidates are looked at in rounds, first requiring quality
- * >= 30, then >= 12, then anything (see {@link QUALITY_FLOORS}); the first round
- * that has a candidate returns its best {@link scoreSetting}. If nothing fits at
- * all, the lowest frame rate, smallest picture and lowest quality are returned
- * with `fitsBudget: false`. Pure function.
+ * Frame rates allowed by `maxFrames` are tried from highest to lowest, first
+ * requiring quality >= 30, then >= 12 (see {@link QUALITY_FLOORS}). The first
+ * combination whose predicted size fits the budget wins; within a frame rate the
+ * highest fitting quality is used. If even 12 does not fit, the lowest allowed
+ * frame rate is used with the best quality that fits, because sharper frames
+ * look better than a few extra blurry ones. Pure function.
  *
  * @param {object} input
  * @param {number} input.duration Clip length in seconds.
- * @param {Record<number, Record<number, number>>} input.bytesPerFrame scale -> quality -> average bytes per frame.
+ * @param {Record<number, number>} input.bytesPerFrame quality -> average bytes per frame.
  * @param {number} input.budgetBytes Target size.
  * @param {number} input.maxFrames Upper bound for `fps * duration`.
  * @returns {EncodingPlan}
@@ -205,53 +249,42 @@ function scoreSetting({ fps, quality, scale }) {
 function planEncoding({ duration, bytesPerFrame, budgetBytes, maxFrames }) {
     const allowedFps = FPS_LADDER.filter((fps) => fps * duration <= maxFrames);
     const fpsOptions = allowedFps.length ? allowedFps : [FPS_LADDER[FPS_LADDER.length - 1]];
+    const qualities = QUALITY_LADDER.filter((q) => Number.isFinite(bytesPerFrame[q]));
+    const predict = (fps, quality) => Math.round(bytesPerFrame[quality] * fps * duration);
 
-    const candidates = [];
-    for (const scale of SCALE_LADDER) {
-        for (const quality of QUALITY_LADDER) {
-            const perFrame = bytesPerFrame[scale] && bytesPerFrame[scale][quality];
-            if (!Number.isFinite(perFrame)) continue;
-            for (const fps of fpsOptions) {
-                const predictedBytes = Math.round(perFrame * fps * duration);
-                candidates.push({ fps, quality, scale, predictedBytes, fitsBudget: predictedBytes <= budgetBytes });
+    for (const floor of QUALITY_FLOORS) {
+        for (const fps of fpsOptions) {
+            for (const quality of qualities) {
+                if (quality < floor) break;
+                const predictedBytes = predict(fps, quality);
+                if (predictedBytes <= budgetBytes) return { fps, quality, predictedBytes, fitsBudget: true };
             }
         }
     }
 
-    for (const floor of QUALITY_FLOORS) {
-        let best = null;
-        for (const c of candidates) {
-            if (!c.fitsBudget || c.quality < floor) continue;
-            if (!best || scoreSetting(c) > scoreSetting(best)) best = c;
-        }
-        if (best) return best;
-    }
-
     const fps = fpsOptions[fpsOptions.length - 1];
-    const scale = SCALE_LADDER[SCALE_LADDER.length - 1];
-    const quality = QUALITY_LADDER[QUALITY_LADDER.length - 1];
-    const perFrame = bytesPerFrame[scale] && bytesPerFrame[scale][quality];
-    const predictedBytes = Number.isFinite(perFrame) ? Math.round(perFrame * fps * duration) : Infinity;
-    return { fps, quality, scale, predictedBytes, fitsBudget: false };
+    for (const quality of qualities) {
+        const predictedBytes = predict(fps, quality);
+        if (predictedBytes <= budgetBytes) return { fps, quality, predictedBytes, fitsBudget: true };
+    }
+    const quality = qualities[qualities.length - 1] ?? QUALITY_LADDER[QUALITY_LADDER.length - 1];
+    return { fps, quality, predictedBytes: predict(fps, quality), fitsBudget: false };
 }
 
 /**
  * Next, lighter setting to try after an encode came out too big: lower the
- * quality while it is still above 12, then shrink the picture, then lower the
- * frame rate, then squeeze the quality to the bottom. Returns `null` when
- * nothing lighter is left.
+ * quality while it is still above 12, then lower the frame rate, then squeeze
+ * the quality to the bottom. Returns `null` when nothing lighter is left.
  *
- * @param {{ fps: number, quality: number, scale: number }} current
- * @returns {{ fps: number, quality: number, scale: number } | null}
+ * @param {{ fps: number, quality: number }} current
+ * @returns {{ fps: number, quality: number } | null}
  */
-function lighterSetting({ fps, quality, scale }) {
+function lighterSetting({ fps, quality }) {
     const lowerQuality = QUALITY_LADDER.find((q) => q < quality);
-    const lowerScale = SCALE_LADDER.find((s) => s < scale);
     const lowerFps = FPS_LADDER.find((f) => f < fps);
-    if (lowerQuality !== undefined && quality > 12) return { fps, quality: lowerQuality, scale };
-    if (lowerScale !== undefined) return { fps, quality, scale: lowerScale };
-    if (lowerFps !== undefined) return { fps, quality, scale };
-    if (lowerQuality !== undefined) return { fps, quality: lowerQuality, scale };
+    if (lowerQuality !== undefined && quality > 12) return { fps, quality: lowerQuality };
+    if (lowerFps !== undefined) return { fps: lowerFps, quality };
+    if (lowerQuality !== undefined) return { fps, quality: lowerQuality };
     return null;
 }
 
@@ -259,16 +292,15 @@ function lighterSetting({ fps, quality, scale }) {
  * Quality one step above `quality` whose predicted size, scaled from the size
  * actually obtained, still fits under `maxBytes`. Pure function.
  *
- * @param {{ quality: number, scale: number, bytes: number }} current Result of an encode that fit.
- * @param {Record<number, Record<number, number>>} bytesPerFrame scale -> quality -> average bytes per frame.
+ * @param {{ quality: number, bytes: number }} current Result of an encode that fit.
+ * @param {Record<number, number>} bytesPerFrame quality -> average bytes per frame.
  * @param {number} maxBytes
  * @returns {number | null}
  */
-function higherQualityThatFits({ quality, scale, bytes }, bytesPerFrame, maxBytes) {
-    const costs = bytesPerFrame[scale];
+function higherQualityThatFits({ quality, bytes }, bytesPerFrame, maxBytes) {
     const higher = [...QUALITY_LADDER].reverse().find((q) => q > quality);
-    if (higher === undefined || !costs || !costs[higher] || !costs[quality]) return null;
-    const predicted = (bytes * costs[higher]) / costs[quality];
+    if (higher === undefined || !bytesPerFrame[higher] || !bytesPerFrame[quality]) return null;
+    const predicted = (bytes * bytesPerFrame[higher]) / bytesPerFrame[quality];
     return predicted <= maxBytes * UPGRADE_MARGIN ? higher : null;
 }
 
@@ -277,18 +309,25 @@ function higherQualityThatFits({ quality, scale, bytes }, bytesPerFrame, maxByte
  * left enough room, one more encode at the next quality step is attempted and
  * kept only if it still fits.
  *
- * @returns {Promise<{ encoded: boolean, result: { fps: number, quality: number, scale: number, bytes: number } | null }>}
+ * @param {string} input
+ * @param {string} output
+ * @param {number} duration
+ * @param {{ fps: number, quality: number, bytes: number }} current
+ * @param {Record<number, number>} bytesPerFrame
+ * @param {number} maxBytes
+ * @param {'intra' | 'inter'} mode
+ * @returns {Promise<{ encoded: boolean, result: { fps: number, quality: number, mode: string, bytes: number } | null }>}
  */
-async function tryHigherQuality(input, output, duration, current, bytesPerFrame, maxBytes) {
+async function tryHigherQuality(input, output, duration, current, bytesPerFrame, maxBytes, mode) {
     const quality = higherQualityThatFits(current, bytesPerFrame, maxBytes);
     if (quality === null) return { encoded: false, result: null };
 
     const candidate = `${output}.upgrade.webp`;
     try {
-        const bytes = await encodeWebp(input, candidate, { fps: current.fps, quality, scale: current.scale, duration });
+        const bytes = await encodeWebp(input, candidate, { fps: current.fps, quality, mode, duration });
         if (bytes > maxBytes) return { encoded: true, result: null };
         fs.renameSync(candidate, output);
-        return { encoded: true, result: { fps: current.fps, quality, scale: current.scale, bytes } };
+        return { encoded: true, result: { fps: current.fps, quality, mode, bytes } };
     } finally {
         fs.rmSync(candidate, { force: true });
     }
@@ -298,7 +337,7 @@ async function tryHigherQuality(input, output, duration, current, bytesPerFrame,
  * @typedef {object} StickerResult
  * @property {number} fps
  * @property {number} quality
- * @property {number} scale Internal picture size before enlarging to 512x512.
+ * @property {'intra' | 'inter'} mode
  * @property {number} bytes
  * @property {number} encodes Number of full-length encodes performed.
  * @property {'direct' | 'planned'} strategy
@@ -311,10 +350,10 @@ async function tryHigherQuality(input, output, duration, current, bytesPerFrame,
  * @param {string} input Source video.
  * @param {string} output Destination `.webp`.
  * @param {number} duration Seconds to keep.
- * @param {{ maxBytes: number, maxFrames: number }} limits
+ * @param {{ maxBytes: number, maxFrames: number, preferInterframe?: boolean }} limits
  * @returns {Promise<StickerResult>}
  */
-async function convertToSticker(input, output, duration, { maxBytes, maxFrames }) {
+async function convertToSticker(input, output, duration, { maxBytes, maxFrames, preferInterframe = false }) {
     let encodes = 0;
 
     if (duration <= SHORT_CLIP_SECONDS && DIRECT_ENCODE.fps * duration <= maxFrames) {
@@ -323,27 +362,35 @@ async function convertToSticker(input, output, duration, { maxBytes, maxFrames }
         if (bytes <= maxBytes) return { ...DIRECT_ENCODE, bytes, encodes, strategy: 'direct', oversized: false };
     }
 
-    const bytesPerFrame = await measureBytesPerFrame(input, output, duration);
-    /** @type {{ fps: number, quality: number, scale: number } | null} */
-    let setting = planEncoding({ duration, bytesPerFrame, budgetBytes: maxBytes * BUDGET_RATIO, maxFrames });
-    let last = { fps: setting.fps, quality: setting.quality, scale: setting.scale, bytes: Infinity };
+    const tables = await measureBytesPerFrame(input, output, duration);
+    const order = preferInterframe && tables.inter ? ['inter', 'intra'] : ['intra', 'inter'];
+    let last = { fps: FPS_LADDER[0], quality: QUALITY_LADDER[0], mode: order[0], bytes: Infinity };
 
-    while (setting && encodes < MAX_FULL_ENCODES + 1) {
-        encodes++;
-        const bytes = await encodeWebp(input, output, { ...setting, duration });
-        last = { fps: setting.fps, quality: setting.quality, scale: setting.scale, bytes };
-        if (bytes <= maxBytes) {
-            const upgraded = await tryHigherQuality(input, output, duration, last, bytesPerFrame, maxBytes);
-            if (upgraded.encoded) encodes++;
-            return { ...(upgraded.result || last), encodes, strategy: 'planned', oversized: false };
+    for (const mode of order) {
+        const table = tables[mode];
+        if (!table) continue;
+        let attempts = MAX_FULL_ENCODES;
+        /** @type {{ fps: number, quality: number } | null} */
+        let setting = planEncoding({ duration, bytesPerFrame: table, budgetBytes: maxBytes * BUDGET_RATIO, maxFrames });
+
+        while (setting && attempts > 0) {
+            attempts--;
+            encodes++;
+            const bytes = await encodeWebp(input, output, { ...setting, mode, duration });
+            last = { fps: setting.fps, quality: setting.quality, mode, bytes };
+            if (bytes <= maxBytes) {
+                const upgraded = await tryHigherQuality(input, output, duration, last, table, maxBytes, mode);
+                if (upgraded.encoded) encodes++;
+                return { ...(upgraded.result || last), encodes, strategy: 'planned', oversized: false };
+            }
+            setting = lighterSetting(setting);
         }
-        setting = lighterSetting(setting);
     }
     return { ...last, encodes, strategy: 'planned', oversized: true };
 }
 
 module.exports = {
-    STICKER_SIZE, FPS_LADDER, SCALE_LADDER, QUALITY_LADDER, QUALITY_FLOORS, SCORE_WEIGHTS, COMPRESSION_LEVEL,
-    stickerFilter, encodeWebp, sampleWindows, mapWithConcurrency,
-    measureBytesPerFrame, planEncoding, scoreSetting, lighterSetting, higherQualityThatFits, convertToSticker
+    STICKER_SIZE, FPS_LADDER, QUALITY_LADDER, QUALITY_FLOORS, COMPRESSION_LEVEL, MODES, crThreshold,
+    stickerFilter, encodeWebp, sampleWindows, mapWithConcurrency, interframeEncoderName,
+    measureBytesPerFrame, planEncoding, lighterSetting, higherQualityThatFits, convertToSticker
 };
