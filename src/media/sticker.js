@@ -43,10 +43,11 @@ const { parseWebp } = require('./webp');
 
 const STICKER_SIZE = 512;
 const SHORT_CLIP_SECONDS = 6;
-const DIRECT_ENCODE = Object.freeze({ fps: 15, quality: 50, scale: STICKER_SIZE });
+const DIRECT_ENCODE = Object.freeze({ fps: 30, quality: 55, scale: STICKER_SIZE, anim: true });
+
 
 /** Frame rates considered for long clips, best first. */
-const FPS_LADDER = Object.freeze([15, 12, 10, 8, 6, 5, 4]);
+const FPS_LADDER = Object.freeze([30, 24, 20, 15, 12, 10, 8, 6, 5, 4]);
 /**
  * Internal picture sizes considered for long clips, best first. Frames are
  * scaled to this size and then upscaled to fill the 512x512 canvas.
@@ -70,7 +71,7 @@ const QUALITY_FLOORS = Object.freeze([30, 12, 0]);
  * libwebp effort (0-6). Level 4 produces files within ~2 % of level 6 at the
  * same quality while being many times faster, so it is used for every encode.
  */
-const COMPRESSION_LEVEL = 4;
+const COMPRESSION_LEVEL = 6;
 
 /** Fraction of the 500 KB limit targeted by the prediction (leaves room for estimation error). */
 const BUDGET_RATIO = 0.95;
@@ -104,10 +105,10 @@ function stickerFilter(fps, scale = STICKER_SIZE) {
  * @param {{ fps: number, quality: number, scale?: number, duration?: number }} params
  * @returns {Promise<number>} Output size in bytes.
  */
-async function encodeWebp(input, output, { fps, quality, scale = STICKER_SIZE, duration }) {
+async function encodeWebp(input, output, { fps, quality, scale = STICKER_SIZE, duration, anim = true }) {
     await runFfmpeg([
         ...(duration ? ['-t', duration.toFixed(3)] : []), '-i', input,
-        '-an', '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(quality),
+        '-an', '-c:v', anim ? 'libwebp_anim' : 'libwebp', '-lossless', '0', '-q:v', String(quality),
         '-compression_level', String(COMPRESSION_LEVEL),
         '-vf', stickerFilter(fps, scale), '-loop', '0', output
     ]);
