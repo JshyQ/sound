@@ -1,108 +1,85 @@
 'use strict';
 
 /**
- * Clip audio -> clear Opus/Ogg voice note.
+ * Audio track of a sound sticker: Opus in an Ogg container, mono, exactly as
+ * long as the sticker animation, loudness-normalised, plus the 64-bar waveform
+ * WhatsApp displays.
  *
- * The sticker itself cannot carry sound, so the audio is encoded separately and
- * sent next to it. It has no 500 KB cap, so it can be much cleaner than the old
- * 32 kbps default: libopus at `audioKbps` (96 by default), stereo, 48 kHz.
- *
- * Optional EBU R128 loudness normalisation (-16 LUFS) keeps quiet clips audible
- * and stops loud ones from clipping.
- *
- * Accepts both option shapes used in the codebase: `audioKbps`/`audioChannels`/
- * `audioNormalize` (config style) and the older `kbps`/`leadMs` aliases.
+ * The audio is uploaded separately from the WebP, so its bitrate never competes
+ * with the sticker size budget. 48 kbps mono at 48 kHz is well above voice-note
+ * quality; use 64-96 kbps for music.
  */
 
+const fs = require('node:fs');
 const { runFfmpeg, runFfmpegToBuffer } = require('./ffmpeg');
 
 /**
- * Encoding variants. `wav48` is the default; the others exist only for the test
- * command, to compare how clients play each one.
+ * Encoding variants. `wav48` is the default; the others are only used by the
+ * test command to compare how WhatsApp clients play each one.
+ *
+ * - `direct`: straight conversion from the video's audio.
+ * - `clean`:  timestamps reset to zero, first track only, metadata stripped.
+ * - `wav48`:  decoded to clean 48 kHz PCM first, padded/trimmed to the exact length, then Opus.
+ * - `wav16`:  like `wav48` but 16 kHz and 24 kbps (close to a WhatsApp voice note).
+ * - `voip`:   like `wav48` but 24 kbps with Opus' speech-optimised `voip` mode.
  */
 const AUDIO_MODES = Object.freeze(['direct', 'clean', 'wav48', 'wav16', 'voip']);
 
-/** Per-mode encoder settings. */
-const MODE_SETTINGS = Object.freeze({
-    direct: { application: 'audio', sampleRate: 48000 },
-    clean: { application: 'audio', sampleRate: 48000 },
-    wav48: { application: 'audio', sampleRate: 48000 },
-    wav16: { application: 'audio', sampleRate: 16000 },
-    voip: { application: 'voip', sampleRate: 48000 }
-});
+/** Loudness normalisation: rumble cut, -16 LUFS, -1.5 dBTP ceiling. */
+const LOUDNESS_FILTER = 'highpass=f=55,loudnorm=I=-16:TP=-1.5:LRA=11';
 
 /**
- * Fills in defaults and accepts the legacy option names.
+ * Extracts `duration` seconds of audio from `input` into an Ogg/Opus file.
  *
- * @param {{ mode?: string, kbps?: number, audioKbps?: number, audioChannels?: number,
- *           audioNormalize?: boolean, leadMs?: number, audioLeadMs?: number }} [options]
- */
-function normalizeOptions(options = {}) {
-    const mode = options.mode || 'wav48';
-    if (!AUDIO_MODES.includes(mode)) throw new Error(`unknown audio mode "${mode}"`);
-    return {
-        mode,
-        audioKbps: options.audioKbps ?? options.kbps ?? 96,
-        audioChannels: options.audioChannels ?? 2,
-        audioNormalize: options.audioNormalize ?? true,
-        leadMs: options.audioLeadMs ?? options.leadMs ?? 0
-    };
-}
-
-/**
- * Builds the FFmpeg arguments. `leadMs` skips a few milliseconds into the video:
- * WhatsApp starts the sound slightly after the animation, so this keeps them in
- * sync. `apad` pads short audio and `-t` trims long audio, so the file always
- * lasts exactly `duration`.
+ * In the PCM-based modes the clip starts `leadMs` milliseconds into the video:
+ * WhatsApp starts the sound slightly after the animation, so skipping a few
+ * milliseconds keeps both in sync. The PCM stage pads with silence and trims on
+ * the output side, so the file has exactly `duration * sampleRate` samples.
  *
  * @param {string} input Source video.
  * @param {string} output Destination `.ogg`.
- * @param {number} duration Seconds to keep.
- * @param {object} [options] See {@link normalizeOptions}.
- * @returns {string[]}
+ * @param {number} duration Seconds.
+ * @param {{ mode?: string, kbps?: number, leadMs?: number, loudness?: boolean, application?: 'audio' | 'voip' }} [options]
  */
-function buildAudioArgs(input, output, duration, options = {}) {
-    const { mode, audioKbps, audioChannels, audioNormalize, leadMs } = normalizeOptions(options);
-    const { application, sampleRate } = MODE_SETTINGS[mode];
+async function extractAudio(input, output, duration, {
+    mode = 'wav48', kbps = 48, leadMs = 0, loudness = true, application = 'audio'
+} = {}) {
     const seconds = duration.toFixed(3);
+    const shape = `${loudness ? `${LOUDNESS_FILTER},` : ''}apad=whole_dur=${seconds},aresample=48000:first_pts=0`;
+    const codec = ['-c:a', 'libopus', '-vbr', 'on', '-compression_level', '10',
+        '-application', application, '-map_metadata', '-1'];
 
-    const filters = [];
-    if (mode !== 'direct') {
-        if (audioNormalize) filters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
-        // loudnorm works internally at a high sample rate, so always resample last.
-        filters.push(`aresample=${sampleRate}:first_pts=0`);
-        filters.push(`apad=whole_dur=${seconds}`);
+    if (mode === 'direct') {
+        await runFfmpeg(['-t', seconds, '-i', input, '-vn', '-af', shape, '-ac', '1',
+            ...codec, '-b:a', `${kbps}k`, output]);
+        return;
     }
+    if (mode === 'clean') {
+        await runFfmpeg(['-t', seconds, '-i', input, '-vn', '-map', '0:a:0', '-af', shape, '-ac', '1',
+            ...codec, '-b:a', `${kbps}k`, '-avoid_negative_ts', 'make_zero', output]);
+        return;
+    }
+    if (!AUDIO_MODES.includes(mode)) throw new Error(`unknown audio mode "${mode}"`);
 
-    return [
-        ...(mode !== 'direct' && leadMs > 0 ? ['-ss', (leadMs / 1000).toFixed(3)] : []),
-        '-i', input,
-        '-vn', '-map', '0:a:0',
-        ...(filters.length ? ['-af', filters.join(',')] : []),
-        '-ac', String(audioChannels), '-ar', String(sampleRate),
-        '-c:a', 'libopus', '-b:a', `${audioKbps}k`, '-vbr', 'on', '-application', application,
-        '-t', seconds,
-        ...(mode === 'direct' ? [] : ['-avoid_negative_ts', 'make_zero', '-map_metadata', '-1']),
-        '-f', 'ogg', output
-    ];
+    const sampleRate = mode === 'wav16' ? 16000 : 48000;
+    const wav = `${output}.wav`;
+    await runFfmpeg([
+        ...(leadMs > 0 ? ['-ss', (leadMs / 1000).toFixed(3)] : []),
+        '-i', input, '-vn', '-map', '0:a:0',
+        '-af', `${shape},aresample=${sampleRate}`,
+        '-ac', '1', '-c:a', 'pcm_s16le', '-t', seconds, wav
+    ]);
+    try {
+        const bitrate = mode === 'wav48' ? ['-b:a', `${kbps}k`] : ['-b:a', '24k', '-application', 'voip'];
+        await runFfmpeg(['-i', wav, ...codec, ...bitrate, output]);
+    } finally {
+        fs.rmSync(wav, { force: true });
+    }
 }
 
 /**
- * Encodes the first `duration` seconds of the audio track of `input`.
- *
- * @param {string} input
- * @param {string} output
- * @param {number} duration
- * @param {object} [options] See {@link normalizeOptions}.
- * @returns {Promise<void>}
- */
-async function encodeAudio(input, output, duration, options = {}) {
-    await runFfmpeg(buildAudioArgs(input, output, duration, options));
-}
-
-/**
- * Reduces signed 16-bit little-endian mono PCM to `bars` loudness values scaled
- * to 0-100 (the loudest bar is always 100). Pure function.
+ * Reduces signed 16-bit little-endian mono PCM to `bars` loudness values
+ * scaled to 0-100 (the loudest bar is always 100). Pure function.
  *
  * @param {Buffer} pcm
  * @param {number} [bars]
@@ -136,7 +113,4 @@ async function computeWaveform(file) {
     return waveformFromPcm(pcm);
 }
 
-/** Name the handlers use; same function. */
-const extractAudio = encodeAudio;
-
-module.exports = { AUDIO_MODES, normalizeOptions, buildAudioArgs, encodeAudio, extractAudio, waveformFromPcm, computeWaveform };
+module.exports = { AUDIO_MODES, LOUDNESS_FILTER, extractAudio, waveformFromPcm, computeWaveform };
