@@ -181,6 +181,25 @@ async function handleStickerCommand({ connection, config }, message, videoMessag
     }
 }
 
+convertToSticker(video, webp, duration, {
+                maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames,
+                preferInterframe: preferInterframe(duration),
+                useCloudinary: config.cloudinary.enabled
+            }),
+
+    sticker = await convertToSticker(video, webp, duration, {
+                maxBytes: config.fallbackStickerBytes, maxFrames: config.maxFrames,
+                preferInterframe: preferInterframe(duration),
+                useCloudinary: config.cloudinary.enabled
+            });
+
+await convertToSticker(video, webp, duration, {
+            maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames,
+            preferInterframe: duration >= config.interframeMinSeconds,
+            useCloudinary: config.cloudinary.enabled
+        });
+
+
 /**
  * Test command: sends one sticker per entry of {@link TEST_VARIANTS}. All share
  * the same animation; only the audio encoding changes. Useful to find out which
