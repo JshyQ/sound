@@ -106,6 +106,52 @@ async function runFfprobeJson(args) {
     return JSON.parse(String(stdout));
 }
 
+/** `-encoders` output, resolved once. */
+let encoderListPromise = null;
+/** `-version` output, resolved once. */
+let versionPromise = null;
+
+/**
+ * @returns {Promise<string>} The encoder list of this build (empty when FFmpeg is missing).
+ */
+function encoderList() {
+    encoderListPromise ??= execFileAsync(binaries.ffmpeg, ['-hide_banner', '-encoders'], { maxBuffer: MAX_OUTPUT_BYTES })
+        .then(({ stdout }) => String(stdout))
+        .catch(() => '');
+    return encoderListPromise;
+}
+
+/**
+ * @returns {Promise<string>} The version banner of this build (empty when FFmpeg is missing).
+ */
+function ffmpegVersion() {
+    versionPromise ??= execFileAsync(binaries.ffmpeg, ['-hide_banner', '-version'], { maxBuffer: MAX_OUTPUT_BYTES })
+        .then(({ stdout }) => String(stdout))
+        .catch(() => '');
+    return versionPromise;
+}
+
+/**
+ * @param {string} name Encoder name, e.g. `libwebp`.
+ * @returns {Promise<boolean>}
+ */
+async function supportsEncoder(name) {
+    return new RegExp(`\\s${name}\\s`).test(await encoderList());
+}
+
+/**
+ * Whether this build can write *inter-frame* (temporally predicted) animated
+ * WebP: through the dedicated `libwebp_anim` encoder (FFmpeg 6.1-6.4) or with
+ * `libwebp` itself (FFmpeg >= 7, where both encoders were merged).
+ *
+ * @returns {Promise<boolean>}
+ */
+async function supportsAnimatedWebp() {
+    if (await supportsEncoder('libwebp_anim')) return true;
+    const major = /ffmpeg version n?(\d+)/i.exec(await ffmpegVersion());
+    return major ? Number(major[1]) >= 7 : false;
+}
+
 /**
  * Fails early, with an actionable message, when FFmpeg/FFprobe are missing or
  * were built without the encoders the bot needs.
@@ -115,19 +161,24 @@ async function runFfprobeJson(args) {
 async function assertFfmpegReady() {
     let version;
     try {
-        const { stdout } = await execFileAsync(binaries.ffmpeg, ['-hide_banner', '-version']);
-        version = String(stdout).split('\n')[0];
+        version = (await ffmpegVersion()).split('\n')[0];
+        if (!version) throw new Error('missing');
         await execFileAsync(binaries.ffprobe, ['-hide_banner', '-version']);
     } catch {
         throw new Error('FFmpeg/FFprobe not found. Install FFmpeg and make sure both "ffmpeg" and "ffprobe" ' +
             'are on your PATH, or place them next to the executable, or set FFMPEG_PATH and FFPROBE_PATH.');
     }
-    const { stdout } = await execFileAsync(binaries.ffmpeg, ['-hide_banner', '-encoders'], { maxBuffer: MAX_OUTPUT_BYTES });
-    const missing = ['libwebp', 'libopus'].filter((encoder) => !new RegExp(`\\s${encoder}\\s`).test(String(stdout)));
+    const missing = [];
+    for (const encoder of ['libwebp', 'libopus']) {
+        if (!(await supportsEncoder(encoder))) missing.push(encoder);
+    }
     if (missing.length) {
         throw new Error(`Your FFmpeg build lacks the encoder(s): ${missing.join(', ')}. Install a full FFmpeg build.`);
     }
     return version;
 }
 
-module.exports = { binaries, resolveBinary, setProcessTimeout, runFfmpeg, runFfmpegToBuffer, runFfmpegVerbose, runFfprobeJson, assertFfmpegReady };
+module.exports = {
+    binaries, resolveBinary, setProcessTimeout, runFfmpeg, runFfmpegToBuffer, runFfmpegVerbose, runFfprobeJson,
+    assertFfmpegReady, supportsEncoder, supportsAnimatedWebp
+};
