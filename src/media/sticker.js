@@ -1,40 +1,5 @@
 'use strict';
 
-/**
- * Video -> animated WebP sticker (512x512, transparent padding, under 500 KB).
- *
- * Every frame is encoded as a complete picture with FFmpeg's `libwebp` encoder.
- * The animated encoder (`libwebp_anim`) is deliberately not used: to save space
- * it keeps blocks from the previous frame whenever they changed by less than a
- * tolerance that grows as quality drops (about 15 levels per channel at quality
- * 30, 20 at quality 12), which leaves stale blocks all over moving images.
- *
- * The output size is then dominated by one trade-off: frames per second versus
- * per-frame quality. Because frames are independent, the size grows linearly
- * with the frame count and the cost of one frame does not depend on the frame
- * rate, so the final size is predictable from a tiny sample:
- *
- *   1. Cut a short sample (three 1-second windows spread across the clip).
- *   2. Encode the sample once per quality level, in parallel, and measure the
- *      average bytes per frame for each quality.
- *   3. Pick the highest frame rate that still leaves a decent quality inside the
- *      size budget; when no frame rate allows that, keep the lowest frame rate
- *      and the best quality that fits (see {@link planEncoding}). The frame rate
- *      is capped by `maxFrames` so long stickers do not stutter on phones.
- *   4. Encode the full clip once; if it is still too heavy, step down quality
- *      or frame rate and try again. If it came out with room to spare, try one
- *      quality step higher and keep it when it still fits.
- *
- * Short clips (<= 6 s) are first tried with a single high quality encode,
- * which is almost always under the limit.
- *
- * Long clips (up to 60 s) add a third knob: the detail scale. WhatsApp wants a
- * 512x512 canvas, but a 500 KB budget spread over hundreds of frames cannot hold
- * 512x512 of real detail. Encoding a 384 or 256 px picture upscaled to 512 costs
- * far fewer bytes per frame and looks soft but clean, whereas the same bytes
- * spent on full-size frames look blocky. {@link planEncoding} scores every
- * (fps, scale, quality) combination that fits and picks the best one.
- */
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -42,8 +7,8 @@ const { runFfmpeg } = require('./ffmpeg');
 const { parseWebp } = require('./webp');
 
 const STICKER_SIZE = 512;
-const SHORT_CLIP_SECONDS = 6;
-const DIRECT_ENCODE = Object.freeze({ fps: 30, quality: 55, scale: STICKER_SIZE, anim: true });
+const SHORT_CLIP_SECONDS = 10;
+const DIRECT_ENCODE = Object.freeze({ fps: 30, quality: 35, scale: STICKER_SIZE, anim: true });
 
 
 /** Frame rates considered for long clips, best first. */
@@ -71,7 +36,7 @@ const QUALITY_FLOORS = Object.freeze([30, 12, 0]);
  * libwebp effort (0-6). Level 4 produces files within ~2 % of level 6 at the
  * same quality while being many times faster, so it is used for every encode.
  */
-const COMPRESSION_LEVEL = 6;
+const COMPRESSION_LEVEL = 4;
 
 /** Fraction of the 500 KB limit targeted by the prediction (leaves room for estimation error). */
 const BUDGET_RATIO = 0.95;
