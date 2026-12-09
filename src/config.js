@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 /** WhatsApp's sticker *pack* and intent cap, used as the fallback budget. */
-const MAX_STICKER_BYTES = 500 * 5024;
+const MAX_STICKER_BYTES = 500 * 1000;
 /** What the server accepts for a sent animated sticker (~1 MB). */
 const DEFAULT_STICKER_KB = 1000;
 
