@@ -16,6 +16,12 @@
  * all-intra encoder was introduced to avoid, so it is pinned low: 0 at high
  * quality, rising to 32 only at the very bottom of the ladder.
  *
+ * Encoder options are read from FFmpeg itself before use (see `encoderArgs`), and
+ * an encode that fails with the tuned options is retried with the bare minimum.
+ * Builds differ: `libwebp_anim` disappeared in FFmpeg 7, `cr_threshold` and
+ * friends are not guaranteed everywhere, and a missing option must not cost a
+ * sticker.
+ *
  * The final size is predicted from a short sample (three 1-second windows spread
  * across the clip, cut losslessly):
  *
@@ -26,11 +32,13 @@
  *      out with room to spare, try one quality step higher and keep it if it fits.
  *
  * Short clips (<= 6 s) are first tried with a single high quality intra encode.
+ * Whatever happens, the function only returns once a sticker file exists.
  */
 
 const fs = require('node:fs');
 const os = require('node:os');
-const { runFfmpeg, supportsEncoder, supportsAnimatedWebp } = require('./ffmpeg');
+const { log } = require('../logger');
+const { runFfmpeg, supportsEncoder, supportsAnimatedWebp, encoderOptions } = require('./ffmpeg');
 const { parseWebp } = require('./webp');
 
 const STICKER_SIZE = 512;
@@ -66,6 +74,8 @@ const MAX_FULL_ENCODES = 4;
 /** An upgrade is attempted when its predicted size is within this fraction of the limit (the result is verified anyway). */
 const UPGRADE_MARGIN = 1.03;
 const SAMPLE = Object.freeze({ windows: 3, windowSeconds: 1, fps: 10 });
+/** Parallel sample encodes. */
+const SAMPLE_JOBS = 6;
 
 /** Encoder modes, in the order they are measured. */
 const MODES = Object.freeze(['intra', 'inter']);
@@ -79,6 +89,15 @@ function crThreshold(quality) {
     return CR_THRESHOLD_STEPS[CR_THRESHOLD_STEPS.length - 1][1];
 }
 
+/**
+ * @param {unknown} error
+ * @returns {string} First line of the error message, for the log.
+ */
+function firstLine(error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.split('\n')[0];
+}
+
 /** Cached encoder name for inter-frame encoding (`null` when unsupported). */
 let interframeEncoder;
 /**
@@ -90,6 +109,36 @@ async function interframeEncoderName() {
     else if (await supportsEncoder('libwebp_anim')) interframeEncoder = 'libwebp_anim';
     else interframeEncoder = 'libwebp'; // FFmpeg >= 7: libwebp *is* the animated encoder
     return interframeEncoder;
+}
+
+/** Encoder argument lists already built, keyed by encoder and quality. */
+const encoderArgCache = new Map();
+
+/**
+ * Argument list for one encode, restricted to the options this FFmpeg build
+ * reports for that encoder.
+ *
+ * @param {'intra' | 'inter'} mode
+ * @param {number} quality
+ * @returns {Promise<string[]>}
+ */
+async function encoderArgs(mode, quality) {
+    const encoder = mode === 'inter' ? await interframeEncoderName() : 'libwebp';
+    if (!encoder) throw new Error('this FFmpeg build cannot encode animated WebP with temporal prediction');
+    const key = `${encoder}|${mode === 'inter' ? crThreshold(quality) : 'intra'}|${quality}`;
+    if (encoderArgCache.has(key)) return encoderArgCache.get(key);
+
+    const supported = await encoderOptions(encoder);
+    const args = ['-c:v', encoder, '-lossless', '0', '-q:v', String(quality)];
+    if (supported.has('compression_level')) args.push('-compression_level', String(COMPRESSION_LEVEL));
+    if (supported.has('preset')) args.push('-preset', 'photo');
+    if (supported.has('sharp_yuv')) args.push('-sharp_yuv', '1');
+    if (supported.has('alpha_quality')) args.push('-alpha_quality', '100');
+    if (supported.has('cr_threshold')) {
+        args.push('-cr_threshold', String(mode === 'inter' ? crThreshold(quality) : 0));
+    }
+    encoderArgCache.set(key, args);
+    return args;
 }
 
 /**
@@ -113,17 +162,17 @@ function stickerFilter(fps) {
  * @returns {Promise<number>} Output size in bytes.
  */
 async function encodeWebp(input, output, { fps, quality, duration, mode = 'intra' }) {
-    const inter = mode === 'inter';
-    const encoder = inter ? await interframeEncoderName() : 'libwebp';
-    if (inter && !encoder) throw new Error('this FFmpeg build cannot encode animated WebP with temporal prediction');
-    await runFfmpeg([
-        ...(duration ? ['-t', duration.toFixed(3)] : []), '-i', input,
-        '-an', '-c:v', encoder, '-lossless', '0', '-q:v', String(quality),
-        '-compression_level', String(COMPRESSION_LEVEL),
-        '-preset', 'photo', '-sharp_yuv', '1', '-alpha_quality', '100',
-        '-cr_threshold', String(inter ? crThreshold(quality) : 0),
-        '-vf', stickerFilter(fps), '-loop', '0', output
-    ]);
+    const head = [...(duration ? ['-t', duration.toFixed(3)] : []), '-i', input, '-an'];
+    const tail = ['-vf', stickerFilter(fps), '-loop', '0', output];
+    const args = await encoderArgs(mode, quality);
+
+    try {
+        await runFfmpeg([...head, ...args, ...tail]);
+    } catch (error) {
+        if (args.length <= 6) throw error;
+        log('WARN', `webp encode failed with the tuned options, retrying plainly: ${firstLine(error)}`);
+        await runFfmpeg([...head, '-c:v', args[1], '-lossless', '0', '-q:v', String(quality), ...tail]);
+    }
     return fs.statSync(output).size;
 }
 
@@ -167,6 +216,16 @@ async function mapWithConcurrency(items, limit, fn) {
 }
 
 /**
+ * Rough per-frame costs used when nothing can be measured, so the planner still
+ * has data instead of returning an empty plan.
+ *
+ * @returns {Record<number, number>}
+ */
+function fallbackCostTable() {
+    return Object.fromEntries(QUALITY_LADDER.map((quality) => [quality, Math.max(700, quality * 40)]));
+}
+
+/**
  * Measures the average WebP cost of one frame at every quality of
  * {@link QUALITY_LADDER}, for every requested encoder, using a short lossless
  * sample of the clip.
@@ -195,14 +254,19 @@ async function measureBytesPerFrame(input, output, duration, modes = MODES) {
             for (const quality of QUALITY_LADDER) jobs.push({ mode, quality });
         }
 
-        const limit = Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length);
+        const limit = Math.max(1, Math.min(SAMPLE_JOBS, os.availableParallelism ? os.availableParallelism() : os.cpus().length));
+        let warned = false;
         const measurements = await mapWithConcurrency(jobs, limit, async ({ mode, quality }) => {
             const file = `${output}.${mode}.q${quality}.webp`;
             try {
                 const bytes = await encodeWebp(sample, file, { fps: SAMPLE.fps, quality, mode });
                 const info = parseWebp(fs.readFileSync(file));
                 return { mode, quality, bytes: bytes / Math.max(1, info ? info.frames : 1) };
-            } catch {
+            } catch (error) {
+                if (!warned) {
+                    warned = true;
+                    log('WARN', `sample encode failed (${mode} q${quality}): ${firstLine(error)}`);
+                }
                 return { mode, quality, bytes: NaN };
             } finally {
                 fs.rmSync(file, { force: true });
@@ -214,6 +278,12 @@ async function measureBytesPerFrame(input, output, duration, modes = MODES) {
         for (const { mode, quality, bytes } of measurements) {
             if (!Number.isFinite(bytes)) continue;
             (table[mode] ??= {})[quality] = bytes;
+        }
+        const usable = (mode) => table[mode] && Object.keys(table[mode]).length > 0;
+        for (const mode of Object.keys(table)) if (!usable(mode)) delete table[mode];
+        if (!usable('intra') && !usable('inter')) {
+            log('WARN', 'no usable size measurement, falling back to an estimate');
+            table.intra = fallbackCostTable();
         }
         return table;
     } finally {
@@ -340,12 +410,13 @@ async function tryHigherQuality(input, output, duration, current, bytesPerFrame,
  * @property {'intra' | 'inter'} mode
  * @property {number} bytes
  * @property {number} encodes Number of full-length encodes performed.
- * @property {'direct' | 'planned'} strategy
+ * @property {'direct' | 'planned' | 'fallback'} strategy
  * @property {boolean} oversized True if even the lightest attempt exceeds `maxBytes`.
  */
 
 /**
  * Converts the first `duration` seconds of `input` into a WhatsApp animated sticker.
+ * Returns only once `output` exists and is not empty.
  *
  * @param {string} input Source video.
  * @param {string} output Destination `.webp`.
@@ -385,6 +456,14 @@ async function convertToSticker(input, output, duration, { maxBytes, maxFrames, 
             }
             setting = lighterSetting(setting);
         }
+    }
+
+    if (!fs.existsSync(output) || fs.statSync(output).size === 0) {
+        log('WARN', 'the planner produced no sticker, encoding a plain fallback');
+        encodes++;
+        const fps = FPS_LADDER[FPS_LADDER.length - 1];
+        const bytes = await encodeWebp(input, output, { fps, quality: 20, mode: 'intra', duration });
+        return { fps, quality: 20, mode: 'intra', bytes, encodes, strategy: 'fallback', oversized: bytes > maxBytes };
     }
     return { ...last, encodes, strategy: 'planned', oversized: true };
 }
