@@ -68,24 +68,26 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
     const debug = parseFlag(env.DEBUG, false);
 
     return Object.freeze({
-        command: (env.COMMAND || '!ses').trim().toLowerCase(),
+        command: (env.COMMAND || '!a').trim().toLowerCase(),
         testCommand: (env.TEST_COMMAND || '!t').trim().toLowerCase(),
 
-        maxSeconds: parseNumber(env.MAX_SECONDS, 25, { min: 1, max: 60 }),
-        maxFrames: parseNumber(env.MAX_FRAMES, 250, { min: 30, max: 1000 }),
+        maxSeconds: parseNumber(env.MAX_SECONDS, 30, { min: 1, max: 60 }),
+        maxFrames: parseNumber(env.MAX_FRAMES, 300, { min: 30, max: 1000 }),
         maxStickerBytes: MAX_STICKER_BYTES,
 
-        audioKbps: parseNumber(env.AUDIO_KBPS, 32, { min: 8, max: 128 }),
+        // Audio is a separate Opus voice note, so it is not limited by the 500 KB sticker cap.
+        // 96 kbps stereo is clear for speech and music; 60 s at 96 kbps is about 720 KB.
+        audioKbps: parseNumber(env.AUDIO_KBPS, 96, { min: 8, max: 256 }),
+        audioChannels: parseNumber(env.AUDIO_CHANNELS, 2, { min: 1, max: 2 }),
+        audioNormalize: parseFlag(env.AUDIO_NORMALIZE, true),
         audioLeadMs: parseNumber(env.AUDIO_LEAD_MS, 100, { min: 0, max: 2000 }),
 
         maxParallelJobs: parseNumber(env.MAX_PARALLEL_JOBS, 2, { min: 1, max: 16 }),
         maxMessageAgeSeconds: parseNumber(env.MAX_MESSAGE_AGE_SECONDS, 600, { min: 30 }),
         catchUpOnStart: parseFlag(env.CATCH_UP_ON_START, false),
-        jobTimeoutMs: parseNumber(env.JOB_TIMEOUT_SECONDS, 300, { min: 30 }) * 1000,
+        jobTimeoutMs: parseNumber(env.JOB_TIMEOUT_SECONDS, 420, { min: 30 }) * 1000,
         ffmpegTimeoutMs: parseNumber(env.FFMPEG_TIMEOUT_SECONDS, 180, { min: 10 }) * 1000,
         replyToMessage: parseFlag(env.REPLY_TO_MESSAGE, true),
-        stickerPackName: (env.STICKER_PACK_NAME || '').trim(),
-        stickerAuthor: (env.STICKER_AUTHOR || '').trim(),
         notifyErrors: parseFlag(env.NOTIFY_ERRORS, true),
 
         sessionDir: path.resolve(cwd, env.SESSION_DIR || 'whatsapp_session'),
