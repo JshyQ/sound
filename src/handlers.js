@@ -26,7 +26,6 @@ const { sendSoundSticker, sendText, isTooLargeError, CONNECTION_WAIT_MS } = requ
 const { UserError } = require('./errors');
 const { verifyUpload } = require('./whatsapp/verify');
 
-/** Audio variants sent by the test command. */
 const DOWNLOAD_STEP = Object.freeze({ retries: 3, timeoutMs: 90_000 });
 
 /**
@@ -46,8 +45,8 @@ const TEST_VARIANTS = Object.freeze([
 /**
  * Length of the sticker: the whole video, capped at `maxSeconds`.
  *
- * @param {number | null} probedDuration Duration measured by FFprobe.
- * @param {number | null | undefined} declaredSeconds Duration announced by the sender's app.
+ * @param {number | null} probedDuration
+ * @param {number | null | undefined} declaredSeconds
  * @param {number} maxSeconds
  * @returns {number}
  */
@@ -88,6 +87,11 @@ async function downloadAndProbe(connection, message, file) {
  * from the requested length; a mismatch would make the sound drift every time
  * the sticker loops.
  *
+ * @param {string} video
+ * @param {string} webp
+ * @param {string} ogg
+ * @param {number} requestedDuration
+ * @param {any} config
  * @returns {Promise<number>} Final length in seconds.
  */
 async function syncAudioToAnimation(video, webp, ogg, requestedDuration, config) {
@@ -97,8 +101,10 @@ async function syncAudioToAnimation(video, webp, ogg, requestedDuration, config)
     let audio = await inspectAudio(ogg).catch(() => null);
     if (!audio || !audio.duration || Math.abs(audio.duration - animation.duration) > 0.01) {
         await extractAudio(video, ogg, animation.duration, {
-            kbps: config.audioKbps, leadMs: config.audioLeadMs,
-            loudness: config.audioLoudness, application: config.audioApplication
+            kbps: config.audioKbps,
+            leadMs: config.audioLeadMs,
+            loudness: config.audioLoudness,
+            application: config.audioApplication
         });
         audio = await inspectAudio(ogg).catch(() => audio);
     }
@@ -122,20 +128,25 @@ async function handleStickerCommand({ connection, config }, message, videoMessag
     const video = path.join(work.dir, 'input.mp4');
     const webp = path.join(work.dir, 'sticker.webp');
     const ogg = path.join(work.dir, 'audio.ogg');
-    const preferInterframe = (seconds) => seconds >= config.interframeMinSeconds;
+    const useCloudinary = config.cloudinary.enabled;
 
     try {
         const info = await downloadAndProbe(connection, message, video);
         const duration = clipDuration(info.duration, videoMessage.seconds, config.maxSeconds);
         const convertStartedAt = Date.now();
+
         let sticker = (await runStep('convert (ffmpeg)', () => Promise.all([
             convertToSticker(video, webp, duration, {
-                maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames,
-                preferInterframe: preferInterframe(duration)
+                maxBytes: config.maxStickerBytes,
+                maxFrames: config.maxFrames,
+                preferInterframe: duration >= config.interframeMinSeconds,
+                useCloudinary
             }),
             extractAudio(video, ogg, duration, {
-                kbps: config.audioKbps, leadMs: config.audioLeadMs,
-                loudness: config.audioLoudness, application: config.audioApplication
+                kbps: config.audioKbps,
+                leadMs: config.audioLeadMs,
+                loudness: config.audioLoudness,
+                application: config.audioApplication
             })
         ])))[0];
         const convertMs = Date.now() - convertStartedAt;
@@ -159,8 +170,10 @@ async function handleStickerCommand({ connection, config }, message, videoMessag
             if (!isTooLargeError(error) || config.fallbackStickerBytes >= config.maxStickerBytes) throw error;
             log('RETRY', `sticker rejected as too large; re-encoding at ${formatKb(config.fallbackStickerBytes)}`);
             sticker = await convertToSticker(video, webp, duration, {
-                maxBytes: config.fallbackStickerBytes, maxFrames: config.maxFrames,
-                preferInterframe: preferInterframe(duration)
+                maxBytes: config.fallbackStickerBytes,
+                maxFrames: config.maxFrames,
+                preferInterframe: duration >= config.interframeMinSeconds,
+                useCloudinary
             });
             const rebuilt = await syncAudioToAnimation(video, webp, ogg, duration, config);
             await validateOutputs(webp, ogg, rebuilt, config.fallbackStickerBytes);
@@ -169,8 +182,8 @@ async function handleStickerCommand({ connection, config }, message, videoMessag
 
         log('OUT', `sound sticker sent | chat=${chat} | ${duration.toFixed(1)}s ` +
             `(video ${info.duration ? `${info.duration.toFixed(1)}s` : '?'}, max ${config.maxSeconds}s) | ` +
-            `webp=${formatKb(sticker.bytes)} ${sticker.fps}fps q${sticker.quality} ${sticker.mode} ` +
-            `(${sticker.strategy}, ${sticker.encodes} encode(s)${sticker.oversized ? ', OVER BUDGET' : ''}) | ` +
+            `webp=${formatKb(sticker.bytes)} ${sticker.fps}fps q${sticker.quality} ${sticker.mode} ${sticker.strategy} ` +
+            `(${sticker.encodes} encode(s)${sticker.oversized ? ', OVER BUDGET' : ''}) | ` +
             `audio=${formatKb(fs.statSync(ogg).size)} | ` +
             `ffmpeg=${convertMs}ms send=${Date.now() - sendStartedAt}ms total=${Date.now() - startedAt}ms` +
             `${work.persistent ? ` | files in ${path.relative(process.cwd(), work.dir)}` : ''}`);
@@ -181,29 +194,9 @@ async function handleStickerCommand({ connection, config }, message, videoMessag
     }
 }
 
-convertToSticker(video, webp, duration, {
-                maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames,
-                preferInterframe: preferInterframe(duration),
-                useCloudinary: config.cloudinary.enabled
-            }),
-
-    sticker = await convertToSticker(video, webp, duration, {
-                maxBytes: config.fallbackStickerBytes, maxFrames: config.maxFrames,
-                preferInterframe: preferInterframe(duration),
-                useCloudinary: config.cloudinary.enabled
-            });
-
-await convertToSticker(video, webp, duration, {
-            maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames,
-            preferInterframe: duration >= config.interframeMinSeconds,
-            useCloudinary: config.cloudinary.enabled
-        });
-
-
 /**
  * Test command: sends one sticker per entry of {@link TEST_VARIANTS}. All share
- * the same animation; only the audio encoding changes. Useful to find out which
- * encoding a given phone/client plays.
+ * the same animation; only the audio encoding changes.
  *
  * @param {JobContext} context
  * @param {any} message
@@ -218,8 +211,10 @@ async function handleTestCommand({ connection, config }, message, videoMessage) 
         const info = await downloadAndProbe(connection, message, video);
         const duration = clipDuration(info.duration, videoMessage.seconds, config.maxSeconds);
         await convertToSticker(video, webp, duration, {
-            maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames,
-            preferInterframe: duration >= config.interframeMinSeconds
+            maxBytes: config.maxStickerBytes,
+            maxFrames: config.maxFrames,
+            preferInterframe: duration >= config.interframeMinSeconds,
+            useCloudinary: config.cloudinary.enabled
         });
         const animation = parseWebp(fs.readFileSync(webp));
         const finalDuration = animation && animation.duration > 0 ? animation.duration : duration;
@@ -229,8 +224,11 @@ async function handleTestCommand({ connection, config }, message, videoMessage) 
         for (const [index, variant] of TEST_VARIANTS.entries()) {
             const ogg = path.join(work.dir, `audio_${index + 1}_${variant.mode}.ogg`);
             await extractAudio(video, ogg, finalDuration, {
-                mode: variant.mode, kbps: config.audioKbps, leadMs: config.audioLeadMs,
-                loudness: config.audioLoudness, application: config.audioApplication
+                mode: variant.mode,
+                kbps: config.audioKbps,
+                leadMs: config.audioLeadMs,
+                loudness: config.audioLoudness,
+                application: config.audioApplication
             });
             const label = `Variant ${index + 1}: ${variant.label} (${formatKb(fs.statSync(ogg).size)})`;
             await sendText(connection, chat, label);
