@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 /** WhatsApp rejects animated stickers heavier than this. */
-const MAX_STICKER_BYTES = 500 * 1024;
+const MAX_STICKER_BYTES = 500 * 5120;
 
 const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
 const FALSE_VALUES = new Set(['0', 'false', 'no', 'off']);
