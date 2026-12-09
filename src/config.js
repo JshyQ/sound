@@ -11,8 +11,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-/** WhatsApp rejects animated stickers heavier than this. */
-const MAX_STICKER_BYTES = 500 * 5120;
+/**
+ * WhatsApp's sticker *pack* and intent cap. Kept as the fallback budget used
+ * when the server rejects a heavier sticker.
+ */
+const MAX_STICKER_BYTES = 500 * 1024;
+/** What the server accepts for a sent animated sticker (~1 MB). */
+const DEFAULT_STICKER_KB = 900;
 
 const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
 const FALSE_VALUES = new Set(['0', 'false', 'no', 'off']);
@@ -71,22 +76,23 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
         command: (env.COMMAND || '!a').trim().toLowerCase(),
         testCommand: (env.TEST_COMMAND || '!t').trim().toLowerCase(),
 
-        maxSeconds: parseNumber(env.MAX_SECONDS, 30, { min: 1, max: 60 }),
-        maxFrames: parseNumber(env.MAX_FRAMES, 300, { min: 30, max: 1000 }),
-        maxStickerBytes: MAX_STICKER_BYTES,
+        maxSeconds: parseNumber(env.MAX_SECONDS, 30, { min: 1, max: 120 }),
+        maxFrames: parseNumber(env.MAX_FRAMES, 720, { min: 30, max: 2400 }),
+        maxStickerBytes: Math.round(parseNumber(env.MAX_STICKER_KB, DEFAULT_STICKER_KB, { min: 100, max: 1500 }) * 1024),
+        fallbackStickerBytes: Math.round(parseNumber(env.FALLBACK_STICKER_KB, 500, { min: 100, max: 1500 }) * 1024),
+        /** Clips at least this long are encoded with inter-frame prediction first. */
+        interframeMinSeconds: parseNumber(env.INTERFRAME_MIN_SECONDS, 6, { min: 0, max: 120 }),
 
-        // Audio is a separate Opus voice note, so it is not limited by the 500 KB sticker cap.
-        // 96 kbps stereo is clear for speech and music; 60 s at 96 kbps is about 720 KB.
-        audioKbps: parseNumber(env.AUDIO_KBPS, 96, { min: 8, max: 256 }),
-        audioChannels: parseNumber(env.AUDIO_CHANNELS, 2, { min: 1, max: 2 }),
-        audioNormalize: parseFlag(env.AUDIO_NORMALIZE, true),
+        audioKbps: parseNumber(env.AUDIO_KBPS, 48, { min: 16, max: 96 }),
+        audioApplication: (env.AUDIO_APPLICATION || 'audio').trim().toLowerCase() === 'voip' ? 'voip' : 'audio',
+        audioLoudness: parseFlag(env.AUDIO_LOUDNESS, true),
         audioLeadMs: parseNumber(env.AUDIO_LEAD_MS, 100, { min: 0, max: 2000 }),
 
         maxParallelJobs: parseNumber(env.MAX_PARALLEL_JOBS, 2, { min: 1, max: 16 }),
         maxMessageAgeSeconds: parseNumber(env.MAX_MESSAGE_AGE_SECONDS, 600, { min: 30 }),
         catchUpOnStart: parseFlag(env.CATCH_UP_ON_START, false),
         jobTimeoutMs: parseNumber(env.JOB_TIMEOUT_SECONDS, 420, { min: 30 }) * 1000,
-        ffmpegTimeoutMs: parseNumber(env.FFMPEG_TIMEOUT_SECONDS, 180, { min: 10 }) * 1000,
+        ffmpegTimeoutMs: parseNumber(env.FFMPEG_TIMEOUT_SECONDS, 300, { min: 10 }) * 1000,
         replyToMessage: parseFlag(env.REPLY_TO_MESSAGE, true),
         notifyErrors: parseFlag(env.NOTIFY_ERRORS, true),
 
@@ -104,4 +110,4 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
     });
 }
 
-module.exports = { MAX_STICKER_BYTES, loadEnvFile, loadConfig, parseNumber, parseFlag };
+module.exports = { MAX_STICKER_BYTES, DEFAULT_STICKER_KB, loadEnvFile, loadConfig, parseNumber, parseFlag };
