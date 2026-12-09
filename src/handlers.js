@@ -22,10 +22,9 @@ const { convertToSticker } = require('./media/sticker');
 const { extractAudio } = require('./media/audio');
 const { parseWebp } = require('./media/webp');
 const { validateOutputs } = require('./media/validate');
-const { sendSoundSticker, sendText, CONNECTION_WAIT_MS } = require('./whatsapp/send');
+const { sendSoundSticker, sendText, isTooLargeError, CONNECTION_WAIT_MS } = require('./whatsapp/send');
 const { UserError } = require('./errors');
 const { verifyUpload } = require('./whatsapp/verify');
-const { downloadLink, formatSeconds } = require('./media/link');
 
 /** Audio variants sent by the test command. */
 const DOWNLOAD_STEP = Object.freeze({ retries: 3, timeoutMs: 90_000 });
@@ -71,30 +70,7 @@ async function downloadAndProbe(connection, message, file) {
             { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage });
     }, DOWNLOAD_STEP);
     fs.writeFileSync(file, /** @type {Buffer} */ (data));
-    return probeWithAudio(file);
-}
 
-/**
- * Downloads the linked YouTube/TikTok clip into `file` with yt-dlp and probes it.
- *
- * @param {{ url: string, range: any }} link
- * @param {string} dir Work directory.
- * @param {string} file
- * @param {number} maxSeconds
- */
-async function downloadLinkAndProbe(link, dir, file, maxSeconds) {
-    const downloaded = await runStep('download link (yt-dlp)', () => downloadLink(link, dir, maxSeconds), { retries: 1 });
-    fs.renameSync(downloaded.file, file);
-    log('LINK', `${link.url} | ${formatSeconds(downloaded.start)}-${formatSeconds(downloaded.end)} | ${formatKb(fs.statSync(file).size)}`);
-    return probeWithAudio(file);
-}
-
-/**
- * Probes `file` and rejects videos without sound.
- *
- * @param {string} file
- */
-async function probeWithAudio(file) {
     let info;
     try {
         info = await runStep('probe video', () => probeVideo(file));
@@ -120,7 +96,10 @@ async function syncAudioToAnimation(video, webp, ogg, requestedDuration, config)
 
     let audio = await inspectAudio(ogg).catch(() => null);
     if (!audio || !audio.duration || Math.abs(audio.duration - animation.duration) > 0.01) {
-        await extractAudio(video, ogg, animation.duration, { kbps: config.audioKbps, leadMs: config.audioLeadMs });
+        await extractAudio(video, ogg, animation.duration, {
+            kbps: config.audioKbps, leadMs: config.audioLeadMs,
+            loudness: config.audioLoudness, application: config.audioApplication
+        });
         audio = await inspectAudio(ogg).catch(() => audio);
     }
     const drift = audio && audio.duration ? Math.round((audio.duration - animation.duration) * 1000) : '?';
@@ -143,37 +122,56 @@ async function handleStickerCommand({ connection, config }, message, videoMessag
     const video = path.join(work.dir, 'input.mp4');
     const webp = path.join(work.dir, 'sticker.webp');
     const ogg = path.join(work.dir, 'audio.ogg');
+    const preferInterframe = (seconds) => seconds >= config.interframeMinSeconds;
 
     try {
-        const link = videoMessage && videoMessage.link;
-        const info = link
-            ? await downloadLinkAndProbe(link, work.dir, video, config.maxSeconds)
-            : await downloadAndProbe(connection, message, video);
-        const duration = clipDuration(info.duration, link ? null : videoMessage.seconds, config.maxSeconds);
+        const info = await downloadAndProbe(connection, message, video);
+        const duration = clipDuration(info.duration, videoMessage.seconds, config.maxSeconds);
         const convertStartedAt = Date.now();
-        const [sticker] = await runStep('convert (ffmpeg)', () => Promise.all([
-            convertToSticker(video, webp, duration, { maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames }),
-            extractAudio(video, ogg, duration, { kbps: config.audioKbps, leadMs: config.audioLeadMs })
-        ]));
+        let sticker = (await runStep('convert (ffmpeg)', () => Promise.all([
+            convertToSticker(video, webp, duration, {
+                maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames,
+                preferInterframe: preferInterframe(duration)
+            }),
+            extractAudio(video, ogg, duration, {
+                kbps: config.audioKbps, leadMs: config.audioLeadMs,
+                loudness: config.audioLoudness, application: config.audioApplication
+            })
+        ])))[0];
         const convertMs = Date.now() - convertStartedAt;
 
         const finalDuration = await syncAudioToAnimation(video, webp, ogg, duration, config);
         await validateOutputs(webp, ogg, finalDuration, config.maxStickerBytes);
 
         const sendStartedAt = Date.now();
-        const uploaded = await sendSoundSticker(connection, chat, {
+        const sendOptions = (seconds) => ({
             webpPath: webp,
             oggPath: ogg,
-            seconds: Math.max(1, Math.round(finalDuration)),
+            seconds: Math.max(1, Math.round(seconds)),
             quoted: config.replyToMessage ? message : undefined,
-            debug: config.debug,
-            metadata: { packName: config.stickerPackName, author: config.stickerAuthor }
+            debug: config.debug
         });
+
+        let uploaded;
+        try {
+            uploaded = await sendSoundSticker(connection, chat, sendOptions(finalDuration));
+        } catch (error) {
+            if (!isTooLargeError(error) || config.fallbackStickerBytes >= config.maxStickerBytes) throw error;
+            log('RETRY', `sticker rejected as too large; re-encoding at ${formatKb(config.fallbackStickerBytes)}`);
+            sticker = await convertToSticker(video, webp, duration, {
+                maxBytes: config.fallbackStickerBytes, maxFrames: config.maxFrames,
+                preferInterframe: preferInterframe(duration)
+            });
+            const rebuilt = await syncAudioToAnimation(video, webp, ogg, duration, config);
+            await validateOutputs(webp, ogg, rebuilt, config.fallbackStickerBytes);
+            uploaded = await sendSoundSticker(connection, chat, sendOptions(rebuilt));
+        }
 
         log('OUT', `sound sticker sent | chat=${chat} | ${duration.toFixed(1)}s ` +
             `(video ${info.duration ? `${info.duration.toFixed(1)}s` : '?'}, max ${config.maxSeconds}s) | ` +
-            `webp=${formatKb(sticker.bytes)} ${sticker.fps}fps q${sticker.quality} (${sticker.strategy}, ` +
-            `${sticker.encodes} encode(s)${sticker.oversized ? ', OVER 500 KB' : ''}) | audio=${formatKb(fs.statSync(ogg).size)} | ` +
+            `webp=${formatKb(sticker.bytes)} ${sticker.fps}fps q${sticker.quality} ${sticker.mode} ` +
+            `(${sticker.strategy}, ${sticker.encodes} encode(s)${sticker.oversized ? ', OVER BUDGET' : ''}) | ` +
+            `audio=${formatKb(fs.statSync(ogg).size)} | ` +
             `ffmpeg=${convertMs}ms send=${Date.now() - sendStartedAt}ms total=${Date.now() - startedAt}ms` +
             `${work.persistent ? ` | files in ${path.relative(process.cwd(), work.dir)}` : ''}`);
 
@@ -200,7 +198,10 @@ async function handleTestCommand({ connection, config }, message, videoMessage) 
     try {
         const info = await downloadAndProbe(connection, message, video);
         const duration = clipDuration(info.duration, videoMessage.seconds, config.maxSeconds);
-        await convertToSticker(video, webp, duration, { maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames });
+        await convertToSticker(video, webp, duration, {
+            maxBytes: config.maxStickerBytes, maxFrames: config.maxFrames,
+            preferInterframe: duration >= config.interframeMinSeconds
+        });
         const animation = parseWebp(fs.readFileSync(webp));
         const finalDuration = animation && animation.duration > 0 ? animation.duration : duration;
 
@@ -208,10 +209,15 @@ async function handleTestCommand({ connection, config }, message, videoMessage) 
             `TEST: ${TEST_VARIANTS.length} numbered stickers, same animation, different audio encoding. Which ones play?`);
         for (const [index, variant] of TEST_VARIANTS.entries()) {
             const ogg = path.join(work.dir, `audio_${index + 1}_${variant.mode}.ogg`);
-            await extractAudio(video, ogg, finalDuration, { mode: variant.mode, kbps: config.audioKbps, leadMs: config.audioLeadMs });
+            await extractAudio(video, ogg, finalDuration, {
+                mode: variant.mode, kbps: config.audioKbps, leadMs: config.audioLeadMs,
+                loudness: config.audioLoudness, application: config.audioApplication
+            });
             const label = `Variant ${index + 1}: ${variant.label} (${formatKb(fs.statSync(ogg).size)})`;
             await sendText(connection, chat, label);
-            await sendSoundSticker(connection, chat, { webpPath: webp, oggPath: ogg, seconds: Math.max(1, Math.round(finalDuration)), debug: config.debug });
+            await sendSoundSticker(connection, chat, {
+                webpPath: webp, oggPath: ogg, seconds: Math.max(1, Math.round(finalDuration)), debug: config.debug
+            });
             log('TEST', label);
         }
     } finally {
