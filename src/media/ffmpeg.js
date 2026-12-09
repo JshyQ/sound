@@ -14,6 +14,7 @@
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
@@ -110,6 +111,8 @@ async function runFfprobeJson(args) {
 let encoderListPromise = null;
 /** `-version` output, resolved once. */
 let versionPromise = null;
+/** Option names reported by each encoder, cached per encoder. */
+const encoderOptionsCache = new Map();
 
 /**
  * @returns {Promise<string>} The encoder list of this build (empty when FFmpeg is missing).
@@ -140,6 +143,28 @@ async function supportsEncoder(name) {
 }
 
 /**
+ * Names of the AVOptions an encoder accepts, read from `ffmpeg -h encoder=<name>`.
+ * Callers use it to pass only options this FFmpeg build actually knows, so a
+ * build that renamed or dropped one degrades instead of failing.
+ *
+ * @param {string} name
+ * @returns {Promise<Set<string>>}
+ */
+async function encoderOptions(name) {
+    if (encoderOptionsCache.has(name)) return encoderOptionsCache.get(name);
+    const listing = await execFileAsync(binaries.ffmpeg, ['-hide_banner', '-h', `encoder=${name}`], { maxBuffer: MAX_OUTPUT_BYTES })
+        .then(({ stdout }) => String(stdout))
+        .catch(() => '');
+    const options = new Set();
+    for (const line of listing.split('\n')) {
+        const match = /^\s+-([\w.]+)\s/.exec(line);
+        if (match) options.add(match[1]);
+    }
+    encoderOptionsCache.set(name, options);
+    return options;
+}
+
+/**
  * Whether this build can write *inter-frame* (temporally predicted) animated
  * WebP: through the dedicated `libwebp_anim` encoder (FFmpeg 6.1-6.4) or with
  * `libwebp` itself (FFmpeg >= 7, where both encoders were merged).
@@ -153,8 +178,8 @@ async function supportsAnimatedWebp() {
 }
 
 /**
- * Fails early, with an actionable message, when FFmpeg/FFprobe are missing or
- * were built without the encoders the bot needs.
+ * Fails early, with an actionable message, when FFmpeg/FFprobe are missing, were
+ * built without the encoders the bot needs, or cannot actually write a WebP.
  *
  * @returns {Promise<string>} The FFmpeg version line.
  */
@@ -175,10 +200,22 @@ async function assertFfmpegReady() {
     if (missing.length) {
         throw new Error(`Your FFmpeg build lacks the encoder(s): ${missing.join(', ')}. Install a full FFmpeg build.`);
     }
+
+    const probe = path.join(os.tmpdir(), `webp-selftest-${process.pid}.webp`);
+    try {
+        await execFileAsync(binaries.ffmpeg, ['-v', 'error', '-y', '-f', 'lavfi',
+            '-i', 'color=c=black:s=512x512:r=15:d=0.3,format=rgba',
+            '-c:v', 'libwebp', '-lossless', '0', '-q:v', '40', '-loop', '0', probe]);
+        if (!fs.existsSync(probe) || fs.statSync(probe).size === 0) throw new Error('empty output');
+    } catch (error) {
+        throw new Error('FFmpeg could not write a test WebP here: ' + String(error.message).split('\n')[0]);
+    } finally {
+        fs.rmSync(probe, { force: true });
+    }
     return version;
 }
 
 module.exports = {
     binaries, resolveBinary, setProcessTimeout, runFfmpeg, runFfmpegToBuffer, runFfmpegVerbose, runFfprobeJson,
-    assertFfmpegReady, supportsEncoder, supportsAnimatedWebp
+    assertFfmpegReady, supportsEncoder, supportsAnimatedWebp, encoderOptions
 };
